@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Allow older upstream CMakeLists (e.g. fdk-aac v2.0.3) to configure cleanly under CMake 4.x.
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
-set(WHISPERD_VERSION "0.1.3")
+set(WHISPERD_VERSION "0.1.4")
 set(WHISPERD_BACKEND "cpu" CACHE STRING "Accelerator backend: cpu, cuda, vulkan, metal")
 set(WHISPERD_WHISPER_TAG "v1.9.6" CACHE STRING "Pinned ggml-org/whisper.cpp git tag")
 set(WHISPERD_HTTPLIB_TAG "v0.18.3" CACHE STRING "Pinned yhirose/cpp-httplib git tag")
@@ -68,6 +68,7 @@ FetchContent_Declare(
   GIT_REPOSITORY https://github.com/ggml-org/whisper.cpp.git
   GIT_TAG ${WHISPERD_WHISPER_TAG}
   GIT_SHALLOW TRUE
+  PATCH_COMMAND ${CMAKE_COMMAND} -DWHISPER_SRC_FILE=<SOURCE_DIR>/src/whisper.cpp -P ${CMAKE_CURRENT_SOURCE_DIR}/scripts/patch-whisper.cmake
 )
 
 FetchContent_Declare(
@@ -92,6 +93,11 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(whisper_cpp cpp_httplib fdk_aac)
 FetchContent_Populate(minimp4)
+
+# Also ensure existing incremental build trees get the idempotent double-encode patch.
+execute_process(
+  COMMAND ${CMAKE_COMMAND} -DWHISPER_SRC_FILE=${whisper_cpp_SOURCE_DIR}/src/whisper.cpp -P ${CMAKE_CURRENT_SOURCE_DIR}/scripts/patch-whisper.cmake
+)
 
 add_executable(whisperd src/main.cpp)
 target_include_directories(whisperd PRIVATE "${minimp4_SOURCE_DIR}")
