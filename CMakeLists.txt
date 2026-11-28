@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Allow older upstream CMakeLists (e.g. fdk-aac v2.0.3) to configure cleanly under CMake 4.x.
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 
-set(WHISPERD_VERSION "0.1.2")
+set(WHISPERD_VERSION "0.1.3")
 set(WHISPERD_BACKEND "cpu" CACHE STRING "Accelerator backend: cpu, cuda, vulkan, metal")
 set(WHISPERD_WHISPER_TAG "v1.9.6" CACHE STRING "Pinned ggml-org/whisper.cpp git tag")
 set(WHISPERD_HTTPLIB_TAG "v0.18.3" CACHE STRING "Pinned yhirose/cpp-httplib git tag")

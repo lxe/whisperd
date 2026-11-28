@@ -565,13 +565,31 @@ bool decode_via_ffmpeg(const std::string &data, std::vector<float> &out, std::st
 }
 #endif
 
-// Append trailing silence so Whisper does not clip the last word without crossing a 30s window.
-double trailing_pad_seconds(double duration, double pad = 2.0, double window = 30.0) {
+// Append a short trailing silence so Whisper does not clip the final syllable,
+// without creating a multi-second silent tail that triggers "Thank you." hallucinations.
+double trailing_pad_seconds(double duration, double pad = 0.5, double window = 30.0) {
   double position = std::fmod(duration, window);
   if (duration > 0.0 && position + pad > window) {
     return window - position;
   }
   return pad;
+}
+
+bool has_speech_char(const std::string &s) {
+  for (unsigned char c : s) {
+    if (c >= 0x80 || std::isalnum(c)) return true;
+  }
+  return false;
+}
+
+bool is_silent_audio(const std::vector<float> &audio) {
+  if (audio.empty()) return true;
+  float peak = 0.0f;
+  for (float s : audio) {
+    float a = std::abs(s);
+    if (a > peak) peak = a;
+  }
+  return peak < 1e-4f;  // < -80 dBFS pure digital silence
 }
 
 void append_trailing_silence(std::vector<float> &audio) {
@@ -722,6 +740,9 @@ int main(int argc, char **argv) {
     // and disabling them (`no_timestamps = true`) noticeably degrades transcription accuracy.
     wparams.no_timestamps = false;
     wparams.no_context = true;
+    wparams.suppress_blank = true;
+    wparams.suppress_nst = true;
+    wparams.no_speech_thold = 0.6f;
     wparams.translate = false;
     wparams.detect_language = false;
     if (use_beam) {
@@ -740,10 +761,16 @@ int main(int argc, char **argv) {
     std::string combined;
     const int n_seg = whisper_full_n_segments(ctx);
     for (int i = 0; i < n_seg; ++i) {
+      const float no_speech = whisper_full_get_segment_no_speech_prob(ctx, i);
       const char *seg = whisper_full_get_segment_text(ctx, i);
       if (!seg) continue;
       std::string piece = trim(seg);
-      if (piece.empty()) continue;
+      if (piece.empty() || !has_speech_char(piece)) continue;
+      if (no_speech > wparams.no_speech_thold) {
+        std::fprintf(stderr, "[whisperd] dropped no-speech segment (p=%.2f): %s\n",
+                     no_speech, piece.c_str());
+        continue;
+      }
       if (!combined.empty()) combined.push_back(' ');
       combined += piece;
     }
@@ -837,15 +864,18 @@ int main(int argc, char **argv) {
     }
 
     const double audio_sec = static_cast<double>(audio.size()) / static_cast<double>(kSampleRate);
-    append_trailing_silence(audio);
-
-    auto t0 = std::chrono::steady_clock::now();
-    std::string text = run_transcribe(audio, language, prompt);
-    auto infer_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - t0)
-                        .count();
+    std::string text;
+    long long infer_ms = 0;
+    if (!is_silent_audio(audio)) {
+      append_trailing_silence(audio);
+      auto t0 = std::chrono::steady_clock::now();
+      text = run_transcribe(audio, language, prompt);
+      infer_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+    }
     std::fprintf(stderr, "[whisperd] transcribed %.1fs (%s decode=%lldms, infer=%lldms)\n",
-                 audio_sec, decoder_used, static_cast<long long>(decode_ms), static_cast<long long>(infer_ms));
+                 audio_sec, decoder_used, static_cast<long long>(decode_ms), infer_ms);
 
     if (response_format == "text") {
       res.set_content(text, "text/plain; charset=utf-8");
