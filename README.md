@@ -18,12 +18,20 @@ Designed to be embedded by desktop apps (like [Superharness](https://github.com/
   - Warm-up pass on startup + single-line JSON lifecycle events on stdout (`status`, `ready`, `error`).
   - Loopback-only by default, optional constant-time Bearer token auth (`WHISPERD_TOKEN`), and Linux `PR_SET_PDEATHSIG` so it never leaks orphan GPU processes.
 
-## Benchmarks (`ggml-large-v3-turbo-q8_0.bin`, RTX 5090, 5 s audio)
+## Benchmarks (RTX 5090, Whisper Large v3 Turbo, real JFK speech)
 
-| Backend | Cold boot + warm-up | 5 s WAV | 5 s M4A (via ffmpeg) |
-|---|---|---|---|
-| **CUDA** | ~425 ms | **62 ms** | 134 ms |
-| **Vulkan** | ~6.9 s (shader cache) | **55 ms** | 137 ms |
+Median of 5 requests after 1 warm-up call, all returning identical transcripts (`"And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country."`):
+
+| Server | Stack | Runtime Size | Cold Boot | VRAM | 5s WAV (16k) | 5s M4A (16k) | 11s WAV (16k) | 11s M4A (16k) | 11s M4A (44.1k stereo) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`whisperd` v0.1.1 (CUDA)** | Native C++17 (`whisper.cpp` + `minimp4`/`fdk-aac`) | 450 MB | **433 ms** | 1,748 MiB | **56 ms** | **57 ms** | **70 ms** | **74 ms** | **86 ms** |
+| **`whisperd` v0.1.1 (Vulkan)** | Native C++17 (`whisper.cpp` + `minimp4`/`fdk-aac`) | **15 MB** | 456 ms* | **1,133 MiB** | **61 ms** | **62 ms** | **79 ms** | **83 ms** | 96 ms |
+| `whisper.cpp` `whisper-server` (CUDA) | Official C++ (`v1.9.6`, `--convert`) | Source build | 355 ms† | 1,748 MiB | 70 ms | 70 ms | 85 ms | 84 ms | 85 ms |
+| `faster-whisper` + FastAPI (CUDA, `beam=1`) | Python 3.13 + CTranslate2 4.9.1 (`int8_float16`) | 387 MB venv | 1,880 ms | 1,622 MiB | 118 ms | 102 ms | 126 ms | 120 ms | 122 ms |
+| `Speaches` (`latest-cuda` Docker) | Python 3.12 + FastAPI + `faster-whisper` (`int8_float16`) | 5.59 GB image | 4,943 ms | 1,630 MiB | 199 ms | 202 ms | 240 ms | 253 ms | 277 ms |
+
+<sub>*Vulkan first-ever cold boot compiles shaders (~7 s once); subsequent boots are ~456 ms.<br>
+†Stock `whisper-server` skips warm-up at startup (first inference pays kernel init).</sub>
 
 ## Quick Start
 
