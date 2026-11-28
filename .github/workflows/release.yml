@@ -1,0 +1,145 @@
+name: Release whisperd
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64-cpu
+            os: ubuntu-24.04
+            platform: linux
+            arch: x64
+            backend: cpu
+          - name: linux-x64-vulkan
+            os: ubuntu-24.04
+            platform: linux
+            arch: x64
+            backend: vulkan
+          - name: linux-x64-cuda
+            os: ubuntu-24.04
+            platform: linux
+            arch: x64
+            backend: cuda
+          - name: darwin-arm64-metal
+            os: macos-14
+            platform: darwin
+            arch: arm64
+            backend: metal
+          - name: win32-x64-cpu
+            os: windows-2022
+            platform: win32
+            arch: x64
+            backend: cpu
+          - name: win32-x64-vulkan
+            os: windows-2022
+            platform: win32
+            arch: x64
+            backend: vulkan
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake build-essential
+
+      - name: Install Linux Vulkan SDK
+        if: matrix.platform == 'linux' && matrix.backend == 'vulkan'
+        run: |
+          sudo apt-get install -y libvulkan-dev glslc
+
+      - name: Install Linux CUDA Toolkit
+        if: matrix.platform == 'linux' && matrix.backend == 'cuda'
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y cuda-toolkit-12-8
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+          echo "CUDA_HOME=/usr/local/cuda" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda/bin/nvcc" >> "$GITHUB_ENV"
+
+      - name: Install Windows Vulkan SDK
+        if: matrix.platform == 'win32' && matrix.backend == 'vulkan'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/1.4.304.0/windows/VulkanSDK-1.4.304.0-Installer.exe" -OutFile vulkan-sdk.exe
+          Start-Process -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install" -Wait
+          echo "VULKAN_SDK=C:\VulkanSDK\1.4.304.0" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "C:\VulkanSDK\1.4.304.0\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Build & package whisperd (${{ matrix.name }})
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ matrix.backend }}" = "cuda" ]; then
+            EXTRA_ARGS="--cuda-archs 75;80;86;89;90;120-real;120-virtual"
+          fi
+          node scripts/package.mjs \
+            --backend "${{ matrix.backend }}" \
+            --platform "${{ matrix.platform }}" \
+            --arch "${{ matrix.arch }}" \
+            --portable \
+            $EXTRA_ARGS
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whisperd-${{ matrix.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "whisperd $TAG" \
+              --notes "Prebuilt native whisperd binaries (CUDA, Vulkan, Metal, CPU) over whisper.cpp v1.9.6."
+          fi
