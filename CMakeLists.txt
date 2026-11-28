@@ -5,14 +5,20 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(WHISPERD_VERSION "0.1.0" CACHE STRING "whisperd version")
+# Allow older upstream CMakeLists (e.g. fdk-aac v2.0.3) to configure cleanly under CMake 4.x.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+
+set(WHISPERD_VERSION "0.1.1")
 set(WHISPERD_BACKEND "cpu" CACHE STRING "Accelerator backend: cpu, cuda, vulkan, metal")
 set(WHISPERD_WHISPER_TAG "v1.9.6" CACHE STRING "Pinned ggml-org/whisper.cpp git tag")
 set(WHISPERD_HTTPLIB_TAG "v0.18.3" CACHE STRING "Pinned yhirose/cpp-httplib git tag")
+set(WHISPERD_FDKAAC_TAG "v2.0.3" CACHE STRING "Pinned mstorsjo/fdk-aac git tag")
+set(WHISPERD_MINIMP4_REV "741a704744895416258daef4a789965c528130c2" CACHE STRING "Pinned lieff/minimp4 commit")
 option(WHISPERD_PORTABLE "Disable -march=native for distributable prebuilt binaries" OFF)
 
-# Static link libwhisper + libggml into one lean executable, without pulling static cuBLAS bloat.
+# Static link libwhisper + libggml + fdk-aac into one lean executable, without static cuBLAS bloat.
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -21,6 +27,10 @@ set(GGML_CUDA_NCCL OFF CACHE BOOL "" FORCE)
 
 if(WHISPERD_PORTABLE)
   set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+endif()
+
+if(SH_BACKEND)
+  set(WHISPERD_BACKEND "${SH_BACKEND}")
 endif()
 
 if(WHISPERD_BACKEND STREQUAL "cuda")
@@ -67,10 +77,25 @@ FetchContent_Declare(
   GIT_SHALLOW TRUE
 )
 
-FetchContent_MakeAvailable(whisper_cpp cpp_httplib)
+FetchContent_Declare(
+  fdk_aac
+  GIT_REPOSITORY https://github.com/mstorsjo/fdk-aac.git
+  GIT_TAG ${WHISPERD_FDKAAC_TAG}
+  GIT_SHALLOW TRUE
+)
+
+FetchContent_Declare(
+  minimp4
+  GIT_REPOSITORY https://github.com/lieff/minimp4.git
+  GIT_TAG ${WHISPERD_MINIMP4_REV}
+)
+
+FetchContent_MakeAvailable(whisper_cpp cpp_httplib fdk_aac)
+FetchContent_Populate(minimp4)
 
 add_executable(whisperd src/main.cpp)
-target_link_libraries(whisperd PRIVATE whisper httplib::httplib)
+target_include_directories(whisperd PRIVATE "${minimp4_SOURCE_DIR}")
+target_link_libraries(whisperd PRIVATE whisper httplib::httplib FDK-AAC::fdk-aac)
 
 if(UNIX AND NOT APPLE)
   find_package(Threads REQUIRED)

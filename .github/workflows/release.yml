@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.1.1)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.1.1'
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ jobs:
             arch: x64
             backend: cuda
           - name: darwin-arm64-metal
-            os: macos-14
+            os: macos-15
             platform: darwin
             arch: arm64
             backend: metal
@@ -65,10 +65,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build cmake build-essential
 
-      - name: Install Linux Vulkan SDK
+      - name: Install Linux Vulkan SDK + SPIRV-Headers
         if: matrix.platform == 'linux' && matrix.backend == 'vulkan'
         run: |
-          sudo apt-get install -y libvulkan-dev glslc
+          sudo apt-get install -y libvulkan-dev glslc spirv-headers
 
       - name: Install Linux CUDA Toolkit
         if: matrix.platform == 'linux' && matrix.backend == 'cuda'
@@ -81,12 +81,15 @@ jobs:
           echo "CUDA_HOME=/usr/local/cuda" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Install Windows Vulkan SDK
+      - name: Install Windows Vulkan SDK + SPIRV-Headers
         if: matrix.platform == 'win32' && matrix.backend == 'vulkan'
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/1.4.304.0/windows/VulkanSDK-1.4.304.0-Installer.exe" -OutFile vulkan-sdk.exe
           Start-Process -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install" -Wait
+          git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Headers.git spirv-headers-src
+          cmake -S spirv-headers-src -B spirv-headers-build -DCMAKE_INSTALL_PREFIX="C:\VulkanSDK\1.4.304.0"
+          cmake --install spirv-headers-build
           echo "VULKAN_SDK=C:\VulkanSDK\1.4.304.0" | Out-File -FilePath $env:GITHUB_ENV -Append
           echo "C:\VulkanSDK\1.4.304.0\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
@@ -141,5 +144,5 @@ jobs:
             gh release create "$TAG" release-assets/* \
               --repo "${{ github.repository }}" \
               --title "whisperd $TAG" \
-              --notes "Prebuilt native whisperd binaries (CUDA, Vulkan, Metal, CPU) over whisper.cpp v1.9.6."
+              --notes "Prebuilt native whisperd binaries (CUDA, Vulkan, Metal, CPU) over whisper.cpp v1.9.6 with in-process M4A/AAC + WAV decoding."
           fi

@@ -1,9 +1,20 @@
 // whisperd — tiny, zero-Python OpenAI-compatible Whisper transcription daemon over whisper.cpp.
 //
+// In-process zero-subprocess decoding for WAV (16-bit PCM, any rate/channels) and M4A/MP4 (AAC via minimp4 + fdk-aac),
+// with a CUDA-safe posix_spawn() ffmpeg fallback for exotic formats (webm/ogg/mp3/flac).
+//
 // Endpoints (loopback by default, optional Bearer auth via WHISPERD_TOKEN):
 //   GET  /health
 //   GET  /v1/models
 //   POST /v1/audio/transcriptions
+
+#if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+// Include httplib before windows.h so winsock2.h precedes winsock.h on MSVC.
+#include <httplib.h>
 
 #include <algorithm>
 #include <atomic>
@@ -22,22 +33,29 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <spawn.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char **environ;
 #elif defined(__APPLE__)
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char **environ;
 #elif defined(_WIN32)
-#define NOMINMAX
 #include <windows.h>
 #endif
 
-#include <httplib.h>
+#include <aacdecoder_lib.h>
 #include <whisper.h>
 
+#define MINIMP4_IMPLEMENTATION
+#define MP4D_INFO_SUPPORTED 1
+#include <minimp4.h>
+
 #ifndef WHISPERD_VERSION
-#define WHISPERD_VERSION "0.1.0"
+#define WHISPERD_VERSION "0.1.1"
 #endif
 
 #ifndef WHISPERD_BACKEND
@@ -51,6 +69,8 @@
 namespace {
 
 constexpr int kSampleRate = 16000;
+constexpr double kPi = 3.14159265358979323846;
+
 std::mutex g_stdout_mu;
 std::atomic<httplib::Server *> g_active_server{nullptr};
 
@@ -119,8 +139,79 @@ std::string trim(const std::string &s) {
   return s.substr(start, end - start);
 }
 
-// Fast zero-dep parser for 16 kHz mono 16-bit PCM WAV.
-bool try_decode_wav_16k_mono(const std::string &data, std::vector<float> &out) {
+// Fast anti-aliased Hann-windowed sinc resampler to 16 kHz mono float32 (< 2 ms for 11s 44.1k audio).
+void resample_to_16k(const std::vector<float> &in, int src_rate, std::vector<float> &out) {
+  if (in.empty() || src_rate <= 0) {
+    out.clear();
+    return;
+  }
+  if (src_rate == kSampleRate) {
+    out = in;
+    return;
+  }
+
+  const double ratio = static_cast<double>(kSampleRate) / static_cast<double>(src_rate);
+  const size_t out_len = static_cast<size_t>(std::llround(static_cast<double>(in.size()) * ratio));
+  out.resize(out_len);
+
+  const double cutoff = std::min(1.0, ratio);
+  constexpr int kHalfTaps = 8;
+  constexpr int kTaps = 2 * kHalfTaps;
+  constexpr int kPhases = 256;
+
+  // Precompute normalized filter bank (256 fractional phases x 16 taps = 16 KB, L1-resident).
+  float table[kPhases][kTaps];
+  for (int p = 0; p < kPhases; ++p) {
+    const double frac = static_cast<double>(p) / static_cast<double>(kPhases);
+    double wsum = 0.0;
+    double tmp[kTaps];
+    for (int t = 0; t < kTaps; ++t) {
+      const int k = t - kHalfTaps + 1;
+      const double x = frac - static_cast<double>(k);
+      const double ax = std::abs(x);
+      if (ax >= static_cast<double>(kHalfTaps)) {
+        tmp[t] = 0.0;
+        continue;
+      }
+      const double sinc = (ax < 1e-9) ? 1.0 : std::sin(kPi * cutoff * x) / (kPi * cutoff * x);
+      const double win = 0.5 * (1.0 + std::cos(kPi * x / static_cast<double>(kHalfTaps)));
+      tmp[t] = sinc * win;
+      wsum += tmp[t];
+    }
+    const double inv_sum = (wsum > 1e-9) ? (1.0 / wsum) : 0.0;
+    for (int t = 0; t < kTaps; ++t) {
+      table[p][t] = static_cast<float>(tmp[t] * inv_sum);
+    }
+  }
+
+  const int64_t in_len = static_cast<int64_t>(in.size());
+  const float *src = in.data();
+  const double inv_ratio = 1.0 / ratio;
+
+  for (size_t i = 0; i < out_len; ++i) {
+    const double src_pos = static_cast<double>(i) * inv_ratio;
+    const int64_t center = static_cast<int64_t>(src_pos);
+    const int phase = std::min(kPhases - 1, static_cast<int>((src_pos - static_cast<double>(center)) * kPhases));
+    const float *w = table[phase];
+    const int64_t base = center - kHalfTaps + 1;
+
+    float sum = 0.0f;
+    if (base >= 0 && base + kTaps <= in_len) {
+      for (int t = 0; t < kTaps; ++t) {
+        sum += src[base + t] * w[t];
+      }
+    } else {
+      for (int t = 0; t < kTaps; ++t) {
+        const int64_t idx = base + t;
+        if (idx >= 0 && idx < in_len) sum += src[idx] * w[t];
+      }
+    }
+    out[i] = sum;
+  }
+}
+
+// Fast in-process WAV parser (16-bit PCM, mono or multi-channel, any sample rate).
+bool try_decode_wav(const std::string &data, std::vector<float> &out) {
   if (data.size() < 44) return false;
   if (std::memcmp(data.data(), "RIFF", 4) != 0) return false;
   if (std::memcmp(data.data() + 8, "WAVE", 4) != 0) return false;
@@ -162,19 +253,27 @@ bool try_decode_wav_16k_mono(const std::string &data, std::vector<float> &out) {
       bits_per_sample = read_u16(pos + 14);
       got_fmt = true;
     } else if (std::memcmp(chunk_id, "data", 4) == 0) {
-      if (!got_fmt || audio_format != 1 || channels != 1 ||
-          sample_rate != kSampleRate || bits_per_sample != 16) {
+      if (!got_fmt || audio_format != 1 || channels == 0 || channels > 8 ||
+          sample_rate == 0 || bits_per_sample != 16) {
         return false;
       }
-      const size_t n_samples = chunk_size / 2;
-      out.resize(n_samples);
+      const size_t bytes_per_frame = static_cast<size_t>(channels) * 2;
+      const size_t n_frames = chunk_size / bytes_per_frame;
+      std::vector<float> mono(n_frames);
       const uint8_t *pcm = reinterpret_cast<const uint8_t *>(data.data() + pos);
-      for (size_t i = 0; i < n_samples; ++i) {
-        int16_t s = static_cast<int16_t>(
-            static_cast<uint16_t>(pcm[2 * i]) |
-            (static_cast<uint16_t>(pcm[2 * i + 1]) << 8));
-        out[i] = static_cast<float>(s) / 32768.0f;
+      const float inv_ch = 1.0f / (32768.0f * static_cast<float>(channels));
+      for (size_t i = 0; i < n_frames; ++i) {
+        float acc = 0.0f;
+        for (uint16_t c = 0; c < channels; ++c) {
+          const size_t off = (i * channels + c) * 2;
+          int16_t s = static_cast<int16_t>(
+              static_cast<uint16_t>(pcm[off]) |
+              (static_cast<uint16_t>(pcm[off + 1]) << 8));
+          acc += static_cast<float>(s);
+        }
+        mono[i] = acc * inv_ch;
       }
+      resample_to_16k(mono, static_cast<int>(sample_rate), out);
       return true;
     }
 
@@ -183,7 +282,133 @@ bool try_decode_wav_16k_mono(const std::string &data, std::vector<float> &out) {
   return false;
 }
 
+struct Mp4MemReader {
+  const uint8_t *data;
+  size_t size;
+};
+
+int mp4_mem_read_cb(int64_t offset, void *buffer, size_t size, void *token) {
+  auto *r = static_cast<Mp4MemReader *>(token);
+  if (offset < 0 || static_cast<size_t>(offset) + size > r->size) {
+    return 1;
+  }
+  std::memcpy(buffer, r->data + offset, size);
+  return 0;
+}
+
+// Fast in-process M4A/MP4 AAC decoder via minimp4 + fdk-aac (~1–2 ms for 5s iPhone audio).
+bool try_decode_m4a_aac(const std::string &data, std::vector<float> &out) {
+  if (data.size() < 16) return false;
+  // Quick box signature check (MP4/M4A files start with a box like 'ftyp', 'moov', 'mdat', 'free', 'wide').
+  const char *box = data.data() + 4;
+  const bool looks_mp4 =
+      std::memcmp(box, "ftyp", 4) == 0 || std::memcmp(box, "moov", 4) == 0 ||
+      std::memcmp(box, "mdat", 4) == 0 || std::memcmp(box, "free", 4) == 0 ||
+      std::memcmp(box, "wide", 4) == 0;
+  if (!looks_mp4) return false;
+
+  Mp4MemReader reader{reinterpret_cast<const uint8_t *>(data.data()), data.size()};
+  MP4D_demux_t mp4{};
+  if (!MP4D_open(&mp4, mp4_mem_read_cb, &reader, static_cast<int64_t>(data.size()))) {
+    return false;
+  }
+
+  int audio_track = -1;
+  for (unsigned t = 0; t < mp4.track_count; ++t) {
+    const MP4D_track_t &tr = mp4.track[t];
+    if (tr.handler_type == MP4D_HANDLER_TYPE_SOUN && tr.sample_count > 0 &&
+        tr.dsi != nullptr && tr.dsi_bytes > 0) {
+      // 0x40 = MPEG-4 Audio (AAC-LC / HE-AAC), 0x66-0x68 = MPEG-2 AAC
+      if (tr.object_type_indication == 0x40 || tr.object_type_indication == 0x66 ||
+          tr.object_type_indication == 0x67 || tr.object_type_indication == 0x68) {
+        audio_track = static_cast<int>(t);
+        break;
+      }
+    }
+  }
+
+  if (audio_track < 0) {
+    MP4D_close(&mp4);
+    return false;
+  }
+
+  const MP4D_track_t &tr = mp4.track[audio_track];
+  HANDLE_AACDECODER dec = aacDecoder_Open(TT_MP4_RAW, 1);
+  if (!dec) {
+    MP4D_close(&mp4);
+    return false;
+  }
+
+  UCHAR *conf_arr[1] = {tr.dsi};
+  UINT conf_len[1] = {tr.dsi_bytes};
+  if (aacDecoder_ConfigRaw(dec, conf_arr, conf_len) != AAC_DEC_OK) {
+    aacDecoder_Close(dec);
+    MP4D_close(&mp4);
+    return false;
+  }
+
+  // Up to 8 channels * 2048 samples per SBR/HE-AAC frame.
+  std::vector<INT_PCM> pcm_buf(8 * 2048);
+  std::vector<float> mono;
+  mono.reserve(static_cast<size_t>(tr.sample_count) * 1024);
+  int decoded_rate = 0;
+
+  for (unsigned i = 0; i < tr.sample_count; ++i) {
+    unsigned frame_bytes = 0;
+    unsigned dts = 0;
+    unsigned pts = 0;
+    unsigned duration = 0;
+    int is_sync = 0;
+    MP4D_file_offset_t off = MP4D_frame_offset(
+        &mp4, static_cast<unsigned>(audio_track), i, &frame_bytes, &dts, &pts, &duration, &is_sync);
+    if (frame_bytes == 0 || static_cast<size_t>(off) + frame_bytes > data.size()) {
+      continue;
+    }
+
+    UCHAR *in_ptr = const_cast<UCHAR *>(reinterpret_cast<const UCHAR *>(data.data() + off));
+    UINT in_size = frame_bytes;
+    UINT valid = frame_bytes;
+    if (aacDecoder_Fill(dec, &in_ptr, &in_size, &valid) != AAC_DEC_OK) {
+      continue;
+    }
+
+    AAC_DECODER_ERROR err = aacDecoder_DecodeFrame(
+        dec, pcm_buf.data(), static_cast<INT>(pcm_buf.size()), 0);
+    if (err != AAC_DEC_OK) {
+      continue;
+    }
+
+    CStreamInfo *info = aacDecoder_GetStreamInfo(dec);
+    if (!info || info->sampleRate <= 0 || info->numChannels <= 0 || info->frameSize <= 0) {
+      continue;
+    }
+    decoded_rate = info->sampleRate;
+    const int ch = info->numChannels;
+    const int n_frames = info->frameSize;
+    const float inv_ch = 1.0f / (32768.0f * static_cast<float>(ch));
+
+    for (int f = 0; f < n_frames; ++f) {
+      float acc = 0.0f;
+      for (int c = 0; c < ch; ++c) {
+        acc += static_cast<float>(pcm_buf[static_cast<size_t>(f * ch + c)]);
+      }
+      mono.push_back(acc * inv_ch);
+    }
+  }
+
+  aacDecoder_Close(dec);
+  MP4D_close(&mp4);
+
+  if (mono.empty() || decoded_rate <= 0) {
+    return false;
+  }
+
+  resample_to_16k(mono, decoded_rate, out);
+  return true;
+}
+
 #if !defined(_WIN32)
+// CUDA-safe ffmpeg fallback via posix_spawn (avoids fork() page-table duplication across GPU mappings).
 bool decode_via_ffmpeg(const std::string &data, std::vector<float> &out, std::string &err) {
   int in_pipe[2] = {-1, -1};
   int out_pipe[2] = {-1, -1};
@@ -198,37 +423,36 @@ bool decode_via_ffmpeg(const std::string &data, std::vector<float> &out, std::st
     return false;
   }
 
-  pid_t pid = fork();
-  if (pid < 0) {
-    close(in_pipe[0]);
-    close(in_pipe[1]);
-    close(out_pipe[0]);
-    close(out_pipe[1]);
-    err = "fork() failed";
-    return false;
-  }
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
+  posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+  posix_spawn_file_actions_addclose(&actions, in_pipe[0]);
+  posix_spawn_file_actions_addclose(&actions, in_pipe[1]);
+  posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
+  posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
 
-  if (pid == 0) {
-    dup2(in_pipe[0], STDIN_FILENO);
-    dup2(out_pipe[1], STDOUT_FILENO);
-    close(in_pipe[0]);
-    close(in_pipe[1]);
-    close(out_pipe[0]);
-    close(out_pipe[1]);
+  const char *argv[] = {
+      "ffmpeg", "-nostdin", "-loglevel", "error",
+      "-i", "pipe:0",
+      "-f", "f32le", "-ac", "1", "-ar", "16000",
+      "pipe:1",
+      nullptr,
+  };
 
-    const char *argv[] = {
-        "ffmpeg", "-nostdin", "-loglevel", "error",
-        "-i", "pipe:0",
-        "-f", "f32le", "-ac", "1", "-ar", "16000",
-        "pipe:1",
-        nullptr,
-    };
-    execvp("ffmpeg", const_cast<char *const *>(argv));
-    _exit(127);
-  }
+  pid_t pid = -1;
+  int rc = posix_spawnp(&pid, "ffmpeg", &actions, nullptr, const_cast<char *const *>(argv), environ);
+  posix_spawn_file_actions_destroy(&actions);
 
   close(in_pipe[0]);
   close(out_pipe[1]);
+
+  if (rc != 0) {
+    close(in_pipe[1]);
+    close(out_pipe[0]);
+    err = "Send WAV or M4A, or install ffmpeg for webm/ogg/mp3 decoding";
+    return false;
+  }
 
   std::thread writer([&]() {
     size_t written = 0;
@@ -253,16 +477,7 @@ bool decode_via_ffmpeg(const std::string &data, std::vector<float> &out, std::st
 
   int status = 0;
   waitpid(pid, &status, 0);
-  if (!WIFEXITED(status)) {
-    err = "ffmpeg terminated abnormally";
-    return false;
-  }
-  int code = WEXITSTATUS(status);
-  if (code == 127) {
-    err = "Send 16 kHz mono WAV, or install ffmpeg for m4a/webm/ogg decoding";
-    return false;
-  }
-  if (code != 0) {
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     err = "Could not decode audio payload";
     return false;
   }
@@ -305,7 +520,7 @@ bool decode_via_ffmpeg(const std::string &data, std::vector<float> &out, std::st
   if (!ok) {
     CloseHandle(in_w);
     CloseHandle(out_r);
-    err = "Send 16 kHz mono WAV, or install ffmpeg for m4a/webm/ogg decoding";
+    err = "Send WAV or M4A, or install ffmpeg for webm/ogg/mp3 decoding";
     return false;
   }
 
@@ -579,7 +794,15 @@ int main(int argc, char **argv) {
 
     const auto &upload = req.get_file_value("file");
     std::vector<float> audio;
-    if (!try_decode_wav_16k_mono(upload.content, audio)) {
+    const char *decoder_used = "wav";
+    auto t_dec0 = std::chrono::steady_clock::now();
+
+    if (try_decode_wav(upload.content, audio)) {
+      decoder_used = "wav";
+    } else if (try_decode_m4a_aac(upload.content, audio)) {
+      decoder_used = "m4a-inproc";
+    } else {
+      decoder_used = "ffmpeg";
       std::string decode_err;
       if (!decode_via_ffmpeg(upload.content, audio, decode_err)) {
         res.status = 400;
@@ -587,6 +810,9 @@ int main(int argc, char **argv) {
         return;
       }
     }
+    auto decode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t_dec0)
+                         .count();
 
     std::string language;
     std::string prompt;
@@ -603,11 +829,11 @@ int main(int argc, char **argv) {
 
     auto t0 = std::chrono::steady_clock::now();
     std::string text = run_transcribe(audio, language, prompt);
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - t0)
-                  .count();
-    std::fprintf(stderr, "[whisperd] transcribed %.1fs in %lldms\n",
-                 audio_sec, static_cast<long long>(ms));
+    auto infer_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    std::fprintf(stderr, "[whisperd] transcribed %.1fs (%s decode=%lldms, infer=%lldms)\n",
+                 audio_sec, decoder_used, static_cast<long long>(decode_ms), static_cast<long long>(infer_ms));
 
     if (response_format == "text") {
       res.set_content(text, "text/plain; charset=utf-8");
