@@ -24,11 +24,13 @@ Median of 5 requests after 1 warm-up call, all returning identical transcripts (
 
 | Server | Stack | Runtime Size | Cold Boot | VRAM | 5s WAV (16k) | 5s M4A (16k) | 11s WAV (16k) | 11s M4A (16k) | 11s M4A (44.1k stereo) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`whisperd` v0.1.1 (CUDA)** | Native C++17 (`whisper.cpp` + `minimp4`/`fdk-aac`) | 450 MB | **433 ms** | 1,748 MiB | **56 ms** | **57 ms** | **70 ms** | **74 ms** | **86 ms** |
-| **`whisperd` v0.1.1 (Vulkan)** | Native C++17 (`whisper.cpp` + `minimp4`/`fdk-aac`) | **15 MB** | 456 ms* | **1,133 MiB** | **61 ms** | **62 ms** | **79 ms** | **83 ms** | 96 ms |
-| `whisper.cpp` `whisper-server` (CUDA) | Official C++ (`v1.9.6`, `--convert`) | Source build | 355 ms† | 1,748 MiB | 70 ms | 70 ms | 85 ms | 84 ms | 85 ms |
-| `faster-whisper` + FastAPI (CUDA, `beam=1`) | Python 3.13 + CTranslate2 4.9.1 (`int8_float16`) | 387 MB venv | 1,880 ms | 1,622 MiB | 118 ms | 102 ms | 126 ms | 120 ms | 122 ms |
-| `Speaches` (`latest-cuda` Docker) | Python 3.12 + FastAPI + `faster-whisper` (`int8_float16`) | 5.59 GB image | 4,943 ms | 1,630 MiB | 199 ms | 202 ms | 240 ms | 253 ms | 277 ms |
+| **`whisperd` v0.1.2 (CUDA, FP16, `beam=1`)** | Native C++17 (`whisper.cpp` + `minimp4`/`fdk-aac`) | 450 MB | 661 ms | 2,464 MiB | **57 ms** | **57 ms** | **72 ms** | **75 ms** | **88 ms** |
+| **`whisperd` v0.1.2 (CUDA, FP16, `beam=5` default)** | Native C++17 (`whisper.cpp` + `minimp4`/`fdk-aac`) | 450 MB | **509 ms** | 2,524 MiB | **70 ms** | **69 ms** | **99 ms** | **100 ms** | 119 ms |
+| **`whisperd` v0.1.2 (Vulkan, FP16, `beam=5`)** | Native C++17 (`whisper.cpp` + `minimp4`/`fdk-aac`) | **15 MB** | 1,378 ms* | **1,911 MiB** | **78 ms** | **74 ms** | 108 ms | 111 ms | 129 ms |
+| **`whisperd` v0.1.2 (Vulkan, Q8_0, `beam=5`)** | Native C++17 (`whisper.cpp` + `minimp4`/`fdk-aac`) | **15 MB** | 1,378 ms* | **1,193 MiB** | 79 ms | 85 ms | 113 ms | 112 ms | 135 ms |
+| `whisper.cpp` `whisper-server` (CUDA, Q8_0, greedy) | Official C++ (`v1.9.6`, `--convert`) | Source build | 355 ms† | 1,748 MiB | 70 ms | 70 ms | 85 ms | 84 ms | 85 ms |
+| `faster-whisper` + FastAPI (CUDA, `int8`, `beam=1`) | Python 3.13 + CTranslate2 4.9.1 | 387 MB venv | 1,880 ms | 1,622 MiB | 118 ms | 102 ms | 126 ms | 120 ms | 122 ms |
+| `Speaches` (`latest-cuda` Docker, `int8`) | Python 3.12 + FastAPI + `faster-whisper` | 5.59 GB image | 4,943 ms | 1,630 MiB | 199 ms | 202 ms | 240 ms | 253 ms | 277 ms |
 
 <sub>*Vulkan first-ever cold boot compiles shaders (~7 s once); subsequent boots are ~456 ms.<br>
 †Stock `whisper-server` skips warm-up at startup (first inference pays kernel init).</sub>
