@@ -605,6 +605,7 @@ void print_help() {
             << "      --host <ip>           Bind address (default: 127.0.0.1)\n"
             << "      --port <n>            Port to bind (default: 0 = ephemeral)\n"
             << "      --threads <n>         Worker threads (default: min(cores, 16))\n"
+            << "      --beam-size <n>       Beam search size (default: 5; 1 = greedy)\n"
             << "      --token <secret>      Bearer token (or set WHISPERD_TOKEN env var)\n"
             << "      --no-gpu              Disable GPU acceleration\n"
             << "      --version             Print version and build backend\n"
@@ -630,6 +631,7 @@ int main(int argc, char **argv) {
   std::string cli_token;
   int port = 0;
   int threads = 0;
+  int beam_size = 5;
   bool no_gpu = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -653,6 +655,8 @@ int main(int argc, char **argv) {
       port = std::atoi(next_val().c_str());
     } else if (arg == "--threads") {
       threads = std::atoi(next_val().c_str());
+    } else if (arg == "--beam-size") {
+      beam_size = std::max(1, std::atoi(next_val().c_str()));
     } else if (arg == "--token") {
       cli_token = next_val();
     } else if (arg == "--no-gpu") {
@@ -706,15 +710,23 @@ int main(int argc, char **argv) {
   auto run_transcribe = [&](const std::vector<float> &audio,
                             const std::string &language,
                             const std::string &prompt) -> std::string {
-    whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    const bool use_beam = beam_size > 1;
+    whisper_full_params wparams = whisper_full_default_params(
+        use_beam ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY);
     wparams.n_threads = threads;
     wparams.print_progress = false;
     wparams.print_realtime = false;
     wparams.print_special = false;
     wparams.print_timestamps = false;
-    wparams.no_timestamps = true;
+    // Keep timestamp tokens enabled during decoding: whisper-large-v3-turbo is trained with them,
+    // and disabling them (`no_timestamps = true`) noticeably degrades transcription accuracy.
+    wparams.no_timestamps = false;
+    wparams.no_context = true;
     wparams.translate = false;
     wparams.detect_language = false;
+    if (use_beam) {
+      wparams.beam_search.beam_size = beam_size;
+    }
     wparams.language = language.empty() ? "auto" : language.c_str();
     if (!prompt.empty()) {
       wparams.initial_prompt = prompt.c_str();
